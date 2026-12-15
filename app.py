@@ -333,4 +333,129 @@ for t in stunden_tag_24:
     eff_w = w_chiemsee + wetter_impuls(t, 7)
     if abs(eff_w) > 0.15:
         wetter_text_map[t] = f"Wetter-Effekt: {eff_w:+.1f} m³/s"
-    
+    else:
+        wetter_text_map[t] = "Neutral / gering"
+
+zeilen_24h = []
+for t in stunden_tag_24:
+    t_hb_ankunft = t - timedelta(hours=lag_hochberg_h)
+    t_sb_ankunft = t - timedelta(hours=lag_seebruck_h)
+
+    q_hb_eff = hochberg_verlauf_map.get(t_hb_ankunft, basis_hb)
+    q_sb_eff = chiemsee_ausfluss_map.get(t_sb_ankunft, basis_sb)
+    q_ac_eff = achen_verlauf_map.get(t, basis_ac)
+
+    # Rein theoretische Gesamtzufuhr inkl. Mühlbach & stiller Hintergrund-Bäche (+4 m³/s)
+    q_gesamt = max(
+        0.0,
+        (q_hb_eff + q_sb_eff) * summen_faktor
+        + kleine_baeche_hintergrund_m3s
+        + muehlbach_zusatz_m3s,
+    )
+    leistung_mw = q_gesamt * mw_pro_m3s
+    arbeit_mwh = leistung_mw  # 1 Stunde -> MW * 1 h = MWh
+
+    zeilen_24h.append(
+        {
+            "Uhrzeit": t.strftime("%d.%m. %H:%M"),
+            "Zeitraum": "Bisher (ab 00:00)" if t <= aktuelle_stunde else "Prognose",
+            "Hochberg Traun": round(q_hb_eff, 1),
+            "Seebruck Alz (Chiemsee)": round(q_sb_eff, 1),
+            "Tiroler Achen (Staudach)": round(q_ac_eff, 1),
+            "Mühlbach (+m³/s)": round(muehlbach_zusatz_m3s, 1),
+            "Gesamt (m³/s)": round(q_gesamt, 1),
+            "Leistung (MW)": round(leistung_mw, 2),
+            "Energie / h (MWh)": round(arbeit_mwh, 2),
+            "Wetter-Verhalten": wetter_text_map.get(t, "Neutral"),
+        }
+    )
+
+df_24h = pd.DataFrame(zeilen_24h)
+
+# Rein theoretisch automatisch errechnete Werte ab 00:00 Uhr
+zaehler_theoretisch_seit_00 = float(
+    df_24h[df_24h["Zeitraum"] == "Bisher (ab 00:00)"]["Energie / h (MWh)"].sum()
+)
+energie_rest = float(
+    df_24h[df_24h["Zeitraum"] == "Prognose"]["Energie / h (MWh)"].sum()
+)
+energie_24h_gesamt = zaehler_theoretisch_seit_00 + energie_rest
+mittel_q_24h = float(df_24h["Gesamt (m³/s)"].mean())
+
+st.info(
+    f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info} | "
+    f"**Mühlbach:** {muehlbach_modus} | "
+    f"**Zählerstand (theoretisch ab 00:00):** {zaehler_theoretisch_seit_00:.1f} MWh"
+)
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("⚡ 24h-Energie ab 00:00 Uhr", f"{energie_24h_gesamt:.1f} MWh")
+m2.metric("🧮 Zählerstand (theoretisch)", f"{zaehler_theoretisch_seit_00:.1f} MWh")
+m3.metric("🔮 Restliche Stunden (24h)", f"{energie_rest:.1f} MWh")
+m4.metric("💧 Ø Abfluss (24h)", f"{mittel_q_24h:.1f} m³/s")
+
+if vergleich_zaehler_aktiv:
+    diff_mwh = realer_zaehler_mwh - zaehler_theoretisch_seit_00
+    st.caption(
+        f"Vergleich mit realem Zählerstand ({realer_zaehler_mwh:.1f} MWh): "
+        f"Differenz {diff_mwh:+.1f} MWh (Real minus Theorie)."
+    )
+
+tab_prog, tab_chiemsee, tab_wetter, tab_daten = st.tabs(
+    [
+        "📈 24h-Prognose (ab 00:00)",
+        "🏔️ Chiemsee & Tiroler Achen",
+        "🌦️ Wetter & Vorhersage Traunstein",
+        "📋 Tabellen & Pegelwerte",
+    ]
+)
+
+with tab_prog:
+    st.subheader("Leistungsverlauf über 24 Stunden (00:00 – 23:00 Uhr)")
+    st.line_chart(df_24h.set_index("Uhrzeit")[["Leistung (MW)"]])
+
+    st.subheader("Abflussverlauf Hochberg & Seebruck (m³/s)")
+    st.area_chart(
+        df_24h.set_index("Uhrzeit")[
+            ["Hochberg Traun", "Seebruck Alz (Chiemsee)", "Gesamt (m³/s)"]
+        ]
+    )
+    st.dataframe(df_24h, use_container_width=True)
+
+with tab_chiemsee:
+    st.subheader("Chiemsee-Puffer: Tiroler Achen -> Chiemsee -> Seebruck")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Trend Tiroler Achen (seit 00:00)", f"{trend_ac:+.2f} / h")
+    c2.metric("Trend Seebruck (seit 00:00)", f"{trend_sb:+.2f} / h")
+    c3.metric("Puffer-Glättung", f"{chiemsee_glaettung_h} h")
+
+    st.line_chart(
+        df_24h.set_index("Uhrzeit")[["Tiroler Achen (Staudach)", "Seebruck Alz (Chiemsee)"]]
+    )
+
+with tab_wetter:
+    st.subheader("Wetter & Vorhersage – Traunstein")
+    if not df_wetter.empty:
+        st.markdown("**Temperaturvorhersage (°C)**")
+        st.line_chart(df_wetter.set_index("Zeit")[["Temperatur (°C)"]])
+
+        st.markdown("**Niederschlag & Regen (mm)**")
+        st.bar_chart(df_wetter.set_index("Zeit")[["Niederschlag (mm)", "Regen (mm)"]])
+
+        st.dataframe(df_wetter, use_container_width=True)
+    else:
+        st.info("Wetterdaten für Traunstein konnten aktuell nicht geladen werden.")
+
+with tab_daten:
+    st.subheader("Pegelwerte ab heute 00:00 Uhr")
+    for titel, df_p in [
+        ("Hochberg / Traun", df_hb),
+        ("Staudach / Tiroler Achen", df_ac),
+        ("Seebruck / Chiemsee-Alz", df_sb),
+    ]:
+        st.markdown(f"**{titel}**")
+        if not df_p.empty:
+            sub = df_p[df_p["Zeit"] >= tag_start_00]
+            st.dataframe(sub.tail(30) if not sub.empty else df_p.tail(15), use_container_width=True)
+        else:
+            st.info("Keine Werte verfügbar.")

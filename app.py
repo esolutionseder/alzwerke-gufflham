@@ -1,71 +1,88 @@
 import io
 from datetime import timedelta
 
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Alzwerke – 24h Prognose (Traun & Alz)",
-    page_icon="💧",
+    page_title="Alzwerke – 24h Prognose (Traun & Chiemsee/Tiroler Achen)",
+    page_icon="🌊",
     layout="wide",
 )
 
-st.title("💧 24-Stunden-Prognose: Hochberg (Traun) & Seebruck (Chiemsee / Alz)")
-st.caption("Richtwert: 59 m³/s ≈ 31,62 MW | Inkl. Wetter & Vorhersage Traunstein")
+st.title("🌊 24h-Tagesprognose (ab 00:00 Uhr): Traun & Chiemsee (Tiroler Achen)")
+st.caption(
+    "Kombinierte Auswertung mit Chiemsee-Puffer, Tiroler Achen, Wetter & Richtwert 59 m³/s ≈ 31,62 MW"
+)
 
-# --- EINSTELLUNGEN IN DER SEITENLEISTE ---
-st.sidebar.header("⚙️ Prognose-Einstellungen")
-
-# Richtwert: 59 m³/s = 31,62 MW -> 0,535932 MW pro m³/s
-default_faktor = 31.62 / 59.0
+# --- SEITENLEISTE: PARAMETER ---
+st.sidebar.header("⚡ Leistung & Tagesfenster")
 mw_pro_m3s = st.sidebar.number_input(
     "Leistungsfaktor (MW je m³/s)",
     min_value=0.05,
     max_value=5.0,
-    value=round(default_faktor, 6),
+    value=round(31.62 / 59.0, 6),
     step=0.01,
     format="%.4f",
-    help="Standard: 31,62 MW / 59 m³/s ≈ 0,5359 MW pro m³/s",
+    help="Richtwert: 59 m³/s = 31,62 MW -> ca. 0,5359 MW je m³/s",
 )
 
-lag_hochberg_h = st.sidebar.slider(
-    "Laufzeit Hochberg / Traun (Stunden)",
-    min_value=1,
-    max_value=16,
-    value=7,
-    step=1,
-)
+lag_hochberg_h = st.sidebar.slider("Laufzeit Hochberg / Traun (h)", 1, 16, 7, 1)
+lag_seebruck_h = st.sidebar.slider("Laufzeit Seebruck / Alz (h)", 1, 18, 8, 1)
+summen_faktor = st.sidebar.slider("Faktor auf Gesamtzufuhr", 0.50, 1.50, 1.00, 0.02)
 
-lag_seebruck_h = st.sidebar.slider(
-    "Laufzeit Seebruck / Alz (Stunden)",
-    min_value=1,
-    max_value=18,
+st.sidebar.header("🏔️ Chiemsee-Puffer & Tiroler Achen")
+achen_puffer_gewicht = st.sidebar.slider(
+    "Einfluss Tiroler Achen -> Chiemsee-Puffer",
+    min_value=0.0,
+    max_value=1.0,
+    value=0.35,
+    step=0.05,
+    help="Wie stark Änderungen der Tiroler Achen (Staudach) den Chiemsee-Ausfluss über den Puffer mitprägen.",
+)
+chiemsee_glaettung_h = st.sidebar.slider(
+    "Chiemsee-Puffer-Glättung (Stunden)",
+    min_value=2,
+    max_value=24,
     value=8,
     step=1,
+    help="Glättet Zufluss- und Wetterimpulse im Chiemsee, bevor sie am Ausfluss Seebruck ankommen.",
 )
 
-summen_faktor = st.sidebar.slider(
-    "Faktor auf Summe (Traun + Alz)",
-    min_value=0.50,
-    max_value=1.50,
-    value=1.00,
-    step=0.02,
+st.sidebar.header("🌧️ Wetter-Verhalten (Aktuell & Prognose)")
+regen_empfindlichkeit = st.sidebar.slider(
+    "Regen-Reaktion (m³/s je mm Regen > 1 °C)",
+    min_value=0.0,
+    max_value=5.0,
+    value=1.2,
+    step=0.1,
+)
+trend_gewicht = st.sidebar.slider(
+    "Gewicht Pegeltrend seit 00:00 Uhr",
+    min_value=0.0,
+    max_value=2.0,
+    value=0.8,
+    step=0.1,
 )
 
-# --- HND-PEGEL ABRUFEN ---
+# --- HND-PEGEL ---
 PEGEL = {
     "hochberg": {"name": "Hochberg / Traun", "slug": "hochberg-18481006"},
+    "achen": {"name": "Staudach / Tiroler Achen", "slug": "staudach-18454003"},
     "seebruck": {"name": "Seebruck / Chiemsee-Alz", "slug": "seebruck-18403002"},
 }
 
 
 @st.cache_data(ttl=600)
-def lade_hnd_abfluss(slug: str) -> pd.DataFrame:
-    """Lädt Abflusswerte (m³/s) vom HND Bayern."""
+def lade_hnd_reihe(slug: str) -> pd.DataFrame:
+    """Lädt Abfluss- oder Wasserstandswerte vom HND Bayern."""
     urls = [
         f"https://www.hnd.bayern.de/pegel/inn/{slug}/tabelle?methode=abfluss&",
         f"https://www.hnd.bayern.de/pegel/inn/{slug}/abfluss",
+        f"https://www.hnd.bayern.de/pegel/inn/{slug}/tabelle?methode=wasserstand&",
+        f"https://www.hnd.bayern.de/pegel/inn/{slug}",
     ]
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -80,45 +97,45 @@ def lade_hnd_abfluss(slug: str) -> pd.DataFrame:
             for df in tables:
                 cols = [str(c).lower() for c in df.columns]
                 if any("datum" in c or "zeit" in c for c in cols) and any(
-                    "abfluss" in c or "m³/s" in c for c in cols
+                    "abfluss" in c or "m³/s" in c or "wasserstand" in c or "cm" in c
+                    for c in cols
                 ):
                     clean = df.iloc[:, :2].copy()
-                    clean.columns = ["Zeit", "Abfluss"]
+                    clean.columns = ["Zeit", "Wert"]
                     clean["Zeit"] = pd.to_datetime(
                         clean["Zeit"].astype(str).str.strip(),
                         format="%d.%m.%Y %H:%M",
                         errors="coerce",
                     )
-                    clean["Abfluss"] = (
-                        clean["Abfluss"]
+                    clean["Wert"] = (
+                        clean["Wert"]
                         .astype(str)
                         .str.replace("\xa0", "", regex=False)
                         .str.replace(" ", "", regex=False)
                         .str.replace(",", ".", regex=False)
                     )
-                    clean["Abfluss"] = pd.to_numeric(clean["Abfluss"], errors="coerce")
+                    clean["Wert"] = pd.to_numeric(clean["Wert"], errors="coerce")
                     clean = clean.dropna().sort_values("Zeit").reset_index(drop=True)
                     if not clean.empty:
                         return clean
         except Exception:
             continue
-    return pd.DataFrame(columns=["Zeit", "Abfluss"])
+    return pd.DataFrame(columns=["Zeit", "Wert"])
 
 
 @st.cache_data(ttl=1800)
 def lade_wetter_traunstein() -> pd.DataFrame:
-    """Lädt aktuelle Wetterdaten & 48h-Vorhersage für Traunstein (Open-Meteo)."""
+    """Lädt aktuelles Wetter & 48h-Vorhersage für Traunstein / Chiemgau (Open-Meteo)."""
     url = (
         "https://api.open-meteo.com/v1/forecast"
         "?latitude=47.8683&longitude=12.6425"
-        "&current=temperature_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m"
         "&hourly=temperature_2m,precipitation,rain,snowfall,precipitation_probability"
         "&timezone=Europe%2FBerlin&forecast_days=2"
     )
     try:
         data = requests.get(url, timeout=20).json()
         hourly = data["hourly"]
-        df_w = pd.DataFrame(
+        return pd.DataFrame(
             {
                 "Zeit": pd.to_datetime(hourly["time"]),
                 "Temperatur (°C)": hourly["temperature_2m"],
@@ -128,7 +145,6 @@ def lade_wetter_traunstein() -> pd.DataFrame:
                 "Regenwahrscheinlichkeit (%)": hourly["precipitation_probability"],
             }
         )
-        return df_w
     except Exception:
         return pd.DataFrame()
 
@@ -136,152 +152,263 @@ def lade_wetter_traunstein() -> pd.DataFrame:
 if st.button("🔄 Jetzt aktualisieren"):
     st.cache_data.clear()
 
-df_hb = lade_hnd_abfluss(PEGEL["hochberg"]["slug"])
-df_sb = lade_hnd_abfluss(PEGEL["seebruck"]["slug"])
+df_hb = lade_hnd_reihe(PEGEL["hochberg"]["slug"])
+df_ac = lade_hnd_reihe(PEGEL["achen"]["slug"])
+df_sb = lade_hnd_reihe(PEGEL["seebruck"]["slug"])
 df_wetter = lade_wetter_traunstein()
 
 # --- AKTUELLE WERTE OBEN ---
-letzter_hb = float(df_hb["Abfluss"].iloc[-1]) if not df_hb.empty else None
-letzter_sb = float(df_sb["Abfluss"].iloc[-1]) if not df_sb.empty else None
+letzter_hb = float(df_hb["Wert"].iloc[-1]) if not df_hb.empty else None
+letzter_ac = float(df_ac["Wert"].iloc[-1]) if not df_ac.empty else None
+letzter_sb = float(df_sb["Wert"].iloc[-1]) if not df_sb.empty else None
 
 k1, k2, k3 = st.columns(3)
 k1.metric(
     "Hochberg / Traun",
-    f"{letzter_hb:.1f} m³/s" if letzter_hb is not None else "Keine Daten",
+    f"{letzter_hb:.1f}" if letzter_hb is not None else "Keine Daten",
     f"Laufzeit: {lag_hochberg_h} h",
 )
 k2.metric(
+    "Staudach / Tiroler Achen",
+    f"{letzter_ac:.1f}" if letzter_ac is not None else "Keine Daten",
+    "Zufluss in Chiemsee-Puffer",
+)
+k3.metric(
     "Seebruck / Chiemsee-Alz",
-    f"{letzter_sb:.1f} m³/s" if letzter_sb is not None else "Keine Daten",
+    f"{letzter_sb:.1f}" if letzter_sb is not None else "Keine Daten",
     f"Laufzeit: {lag_seebruck_h} h",
 )
 
-if letzter_hb is not None and letzter_sb is not None:
-    q_aktuell = (letzter_hb + letzter_sb) * summen_faktor
-    p_aktuell = q_aktuell * mw_pro_m3s
-    k3.metric(
-        "Resultierende Leistung (Basis)",
-        f"{p_aktuell:.2f} MW",
-        f"Summe: {q_aktuell:.1f} m³/s",
-    )
-elif letzter_hb is not None or letzter_sb is not None:
-    q_teil = ((letzter_hb or 0.0) + (letzter_sb or 0.0)) * summen_faktor
-    k3.metric(
-        "Resultierende Leistung (Teilwerte)",
-        f"{q_teil * mw_pro_m3s:.2f} MW",
-        f"Summe: {q_teil:.1f} m³/s",
-    )
-else:
-    k3.metric("Resultierende Leistung", "–")
-
 st.divider()
 
-# --- 24-STUNDEN-PROGNOSE BERECHNEN ---
+# --- ZEITFENSTER IMMER AB 00:00 UHR NACHTS (24 STUNDEN) ---
+now_berlin = pd.Timestamp.now(tz="Europe/Berlin").tz_localize(None)
+tag_start_00 = now_berlin.normalize()
+stunden_tag_24 = pd.date_range(start=tag_start_00, periods=24, freq="h")
+aktuelle_stunde = now_berlin.floor("h")
+
+
 def zu_stundentakt(df: pd.DataFrame) -> pd.Series:
     if df.empty:
         return pd.Series(dtype=float)
-    return df.set_index("Zeit")["Abfluss"].resample("1h").mean().interpolate(method="time")
+    return df.set_index("Zeit")["Wert"].resample("1h").mean().interpolate(method="time")
 
 
 s_hb = zu_stundentakt(df_hb)
+s_ac = zu_stundentakt(df_ac)
 s_sb = zu_stundentakt(df_sb)
 
-now_h = pd.Timestamp.now(tz="Europe/Berlin").tz_localize(None).floor("h")
-stunden_24 = pd.date_range(start=now_h, periods=24, freq="h")
+
+def trend_seit_00(serie: pd.Series) -> float:
+    if serie.empty:
+        return 0.0
+    sub = serie[serie.index >= tag_start_00]
+    if len(sub) >= 2:
+        delta = float(sub.iloc[-1] - sub.iloc[0])
+        h_diff = max(1.0, (sub.index[-1] - sub.index[0]).total_seconds() / 3600.0)
+        return max(-4.0, min(4.0, delta / h_diff))
+    return 0.0
+
+
+trend_hb = trend_seit_00(s_hb)
+trend_ac = trend_seit_00(s_ac)
+trend_sb = trend_seit_00(s_sb)
 
 basis_hb = float(s_hb.iloc[-1]) if not s_hb.empty else 0.0
+basis_ac = float(s_ac.iloc[-1]) if not s_ac.empty else 0.0
 basis_sb = float(s_sb.iloc[-1]) if not s_sb.empty else 0.0
 
-# Optionaler leichter Regen-Einfluss aus Traunstein (ab > 1 °C, ca. 8h verzögert)
-regen_zusatz = {}
+# Aktueller Wettereffekt (für Einordnung & Verhalten)
+aktuelles_wetter_info = "Keine Wetterdaten"
 if not df_wetter.empty:
     w_idx = df_wetter.set_index("Zeit")
-    for t in stunden_24:
-        fenster = w_idx.loc[t - timedelta(hours=11) : t - timedelta(hours=7)]
-        if not fenster.empty:
-            regen_plusgrad = fenster[fenster["Temperatur (°C)"] > 1.0]["Regen (mm)"].sum()
-            regen_zusatz[t] = float(regen_plusgrad) * 0.8
+    w_now = w_idx.reindex([aktuelle_stunde], method="nearest")
+    if not w_now.empty:
+        t_c = float(w_now["Temperatur (°C)"].iloc[0])
+        rg_mm = float(w_now["Regen (mm)"].iloc[0])
+        sn_cm = float(w_now["Schnee (cm)"].iloc[0])
+        if t_c > 1.0 and rg_mm > 0.1:
+            aktuelles_wetter_info = f"Regen ({rg_mm:.1f} mm bei {t_c:.1f} °C) -> steigender Zufluss"
+        elif t_c <= 0.5 and (sn_cm > 0.1 or rg_mm > 0.1):
+            aktuelles_wetter_info = f"Frost/Schnee ({t_c:.1f} °C) -> Abfluss gedämpft"
+        elif t_c > 2.0 and sn_cm == 0:
+            aktuelles_wetter_info = f"Mild ({t_c:.1f} °C), trocken/Schmelzanteil möglich"
         else:
-            regen_zusatz[t] = 0.0
+            aktuelles_wetter_info = f"{t_c:.1f} °C, aktuell wenig/kein Niederschlag"
 
-prognose_zeilen = []
-for t in stunden_24:
-    t_hb = t - timedelta(hours=lag_hochberg_h)
-    t_sb = t - timedelta(hours=lag_seebruck_h)
 
-    q_hb = float(s_hb.get(t_hb, basis_hb))
-    q_sb = float(s_sb.get(t_sb, basis_sb))
-    extra_regen = regen_zusatz.get(t, 0.0) if t_hb > now_h else 0.0
+def wetter_impuls(ziel_zeit: pd.Timestamp, verzoegerung_h: int) -> float:
+    if df_wetter.empty:
+        return 0.0
+    w_idx = df_wetter.set_index("Zeit")
+    start_w = ziel_zeit - timedelta(hours=verzoegerung_h + 4)
+    end_w = ziel_zeit - timedelta(hours=max(1, verzoegerung_h - 1))
+    fenster = w_idx.loc[start_w:end_w]
+    if fenster.empty:
+        return 0.0
+    regen_warm = float(fenster[fenster["Temperatur (°C)"] > 1.0]["Regen (mm)"].sum())
+    frost_schnee = float(fenster[fenster["Temperatur (°C)"] <= 0.5]["Schnee (cm)"].sum())
+    if regen_warm > 0.1:
+        return regen_warm * regen_empfindlichkeit
+    if frost_schnee > 0.1:
+        return -min(2.5, frost_schnee * 0.25)
+    return 0.0
 
-    q_gesamt = max(0.0, (q_hb + q_sb) * summen_faktor + extra_regen)
+
+# --- CHIEMSEE-PUFFER & 24h-BERECHNUNG AB 00:00 UHR ---
+# Wir bauen zuerst den stündlichen Chiemsee-Zufuhr- & Pufferverlauf ab 00:00 Uhr auf
+puffer_stand = 0.0
+alpha_puffer = 1.0 / max(1.0, float(chiemsee_glaettung_h))
+
+chiemsee_ausfluss_map = {}
+achen_verlauf_map = {}
+hochberg_verlauf_map = {}
+wetter_text_map = {}
+
+for t in stunden_tag_24:
+    stunden_voraus = max(0.0, (t - aktuelle_stunde).total_seconds() / 3600.0)
+
+    # 1. Tiroler Achen (Staudach)
+    if (not s_ac.empty) and (t <= s_ac.index.max()) and (t >= s_ac.index.min()):
+        q_ac = float(s_ac.asof(t))
+    elif (not s_ac.empty) and (t < s_ac.index.min()):
+        q_ac = float(s_ac.iloc[0])
+    else:
+        w_ac = wetter_impuls(t, verzoegerung_h=6)
+        q_ac = max(0.0, basis_ac + trend_ac * trend_gewicht * stunden_voraus + w_ac)
+    achen_verlauf_map[t] = q_ac
+
+    # 2. Chiemsee-Aufpufferung aus Tiroler Achen + direktem Wetter auf den Chiemsee
+    w_chiemsee = wetter_impuls(t, verzoegerung_h=5)
+    achen_abweichung = (q_ac - basis_ac) * achen_puffer_gewicht
+    soll_puffer = achen_abweichung + w_chiemsee
+    puffer_stand = puffer_stand + alpha_puffer * (soll_puffer - puffer_stand)
+
+    # Seebruck (Chiemsee-Ausfluss): ab 00:00 Uhr gemessene Werte nutzen, sonst gepuffert fortschreiben
+    if (not s_sb.empty) and (t <= s_sb.index.max()) and (t >= s_sb.index.min()):
+        q_sb = float(s_sb.asof(t))
+    elif (not s_sb.empty) and (t < s_sb.index.min()):
+        q_sb = float(s_sb.iloc[0])
+    else:
+        q_sb = max(
+            0.0,
+            basis_sb + (trend_sb * trend_gewicht * 0.4 * stunden_voraus) + puffer_stand,
+        )
+    chiemsee_ausfluss_map[t] = q_sb
+
+    # 3. Hochberg (Traun)
+    if (not s_hb.empty) and (t <= s_hb.index.max()) and (t >= s_hb.index.min()):
+        q_hb = float(s_hb.asof(t))
+    elif (not s_hb.empty) and (t < s_hb.index.min()):
+        q_hb = float(s_hb.iloc[0])
+    else:
+        w_hb = wetter_impuls(t, verzoegerung_h=7)
+        q_hb = max(0.0, basis_hb + trend_hb * trend_gewicht * stunden_voraus + w_hb)
+    hochberg_verlauf_map[t] = q_hb
+
+    if abs(w_chiemsee + (wetter_impuls(t, 7))) > 0.15:
+        wetter_text_map[t] = f"Wetter-Effekt: {w_chiemsee + wetter_impuls(t, 7):+.1f} m³/s"
+    else:
+        wetter_text_map[t] = "Neutral / gering"
+
+# Jetzt 24 Stunden ab 00:00 Uhr mit Laufzeiten in die Kraftwerks-Prognose übersetzen
+zeilen_24h = []
+for t in stunden_tag_24:
+    t_hb_ankunft = t - timedelta(hours=lag_hochberg_h)
+    t_sb_ankunft = t - timedelta(hours=lag_seebruck_h)
+
+    q_hb_eff = hochberg_verlauf_map.get(t_hb_ankunft, basis_hb)
+    q_sb_eff = chiemsee_ausfluss_map.get(t_sb_ankunft, basis_sb)
+    q_ac_eff = achen_verlauf_map.get(t, basis_ac)
+
+    q_gesamt = max(0.0, (q_hb_eff + q_sb_eff) * summen_faktor)
     leistung_mw = q_gesamt * mw_pro_m3s
-    arbeit_mwh = leistung_mw  # 1 Stunde Dauer -> MW * 1 h = MWh
+    arbeit_mwh = leistung_mw  # 1 Stunde -> MW * 1 h = MWh
 
-    prognose_zeilen.append(
+    zeilen_24h.append(
         {
-            "Zeitpunkt": t,
-            "Hochberg Traun (m³/s)": round(q_hb, 1),
-            "Seebruck Alz (m³/s)": round(q_sb, 1),
+            "Uhrzeit": t.strftime("%d.%m. %H:%M"),
+            "Zeitraum": "Bisher (ab 00:00)" if t <= aktuelle_stunde else "Prognose",
+            "Hochberg Traun": round(q_hb_eff, 1),
+            "Seebruck Alz (Chiemsee)": round(q_sb_eff, 1),
+            "Tiroler Achen (Staudach)": round(q_ac_eff, 1),
             "Gesamt (m³/s)": round(q_gesamt, 1),
             "Leistung (MW)": round(leistung_mw, 2),
             "Energie / h (MWh)": round(arbeit_mwh, 2),
+            "Wetter-Verhalten": wetter_text_map.get(t, "Neutral"),
         }
     )
 
-df_prog = pd.DataFrame(prognose_zeilen)
-energie_24h_mwh = df_prog["Energie / h (MWh)"].sum()
-mittel_q_24h = df_prog["Gesamt (m³/s)"].mean()
-mittel_p_24h = df_prog["Leistung (MW)"].mean()
+df_24h = pd.DataFrame(zeilen_24h)
 
-# --- REITER (TABS) ---
-tab_prog, tab_wetter, tab_daten = st.tabs(
-    ["📈 24h-Prognose", "🌦️ Wetter & Vorhersage Traunstein", "📋 Tabellen & Pegelhistorie"]
+energie_24h_gesamt = df_24h["Energie / h (MWh)"].sum()
+energie_bisher = df_24h[df_24h["Zeitraum"] == "Bisher (ab 00:00)"]["Energie / h (MWh)"].sum()
+energie_rest = df_24h[df_24h["Zeitraum"] == "Prognose"]["Energie / h (MWh)"].sum()
+mittel_q_24h = df_24h["Gesamt (m³/s)"].mean()
+
+st.info(f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info}")
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("⚡ 24h-Energie ab 00:00 Uhr", f"{energie_24h_gesamt:.1f} MWh")
+m2.metric("🕒 Davon ab 00:00 Uhr", f"{energie_bisher:.1f} MWh")
+m3.metric("🔮 Restliche Stunden (24h)", f"{energie_rest:.1f} MWh")
+m4.metric("💧 Ø Abfluss (24h)", f"{mittel_q_24h:.1f} m³/s")
+
+tab_prog, tab_chiemsee, tab_wetter, tab_daten = st.tabs(
+    [
+        "📈 24h-Prognose (ab 00:00)",
+        "🏔️ Chiemsee & Tiroler Achen",
+        "🌦️ Wetter & Vorhersage Traunstein",
+        "📋 Tabellen & Pegelwerte",
+    ]
 )
 
 with tab_prog:
-    m1, m2, m3 = st.columns(3)
-    m1.metric("⚡ 24h-Energieprognose", f"{energie_24h_mwh:.1f} MWh")
-    m2.metric("💧 Mittlerer Abfluss (24h)", f"{mittel_q_24h:.1f} m³/s")
-    m3.metric("🔋 Mittlere Leistung (24h)", f"{mittel_p_24h:.2f} MW")
-
-    st.subheader("Leistungsverlauf (MW)")
-    st.line_chart(df_prog.set_index("Zeitpunkt")[["Leistung (MW)"]])
+    st.subheader("Leistungsverlauf über 24 Stunden (00:00 – 23:00 Uhr)")
+    st.line_chart(df_24h.set_index("Uhrzeit")[["Leistung (MW)"]])
 
     st.subheader("Abflussverlauf Hochberg & Seebruck (m³/s)")
     st.area_chart(
-        df_prog.set_index("Zeitpunkt")[
-            ["Hochberg Traun (m³/s)", "Seebruck Alz (m³/s)", "Gesamt (m³/s)"]
+        df_24h.set_index("Uhrzeit")[
+            ["Hochberg Traun", "Seebruck Alz (Chiemsee)", "Gesamt (m³/s)"]
         ]
+    )
+    st.dataframe(df_24h, use_container_width=True)
+
+with tab_chiemsee:
+    st.subheader("Chiemsee-Puffer: Tiroler Achen -> Chiemsee -> Seebruck")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Trend Tiroler Achen (seit 00:00)", f"{trend_ac:+.2f} / h")
+    c2.metric("Trend Seebruck (seit 00:00)", f"{trend_sb:+.2f} / h")
+    c3.metric("Puffer-Glättung", f"{chiemsee_glaettung_h} h")
+
+    st.line_chart(
+        df_24h.set_index("Uhrzeit")[["Tiroler Achen (Staudach)", "Seebruck Alz (Chiemsee)"]]
     )
 
 with tab_wetter:
     st.subheader("Wetter & Vorhersage – Traunstein")
     if not df_wetter.empty:
-        aktuell_w = df_wetter.iloc[0]
-        w1, w2, w3 = st.columns(3)
-        w1.metric("Aktuelle Temp. Traunstein", f"{aktuell_w['Temperatur (°C)']:.1f} °C")
-        w2.metric("Aktueller Niederschlag", f"{aktuell_w['Niederschlag (mm)']:.1f} mm")
-        w3.metric("Nächste 24h Regen", f"{df_wetter.iloc[:24]['Regen (mm)'].sum():.1f} mm")
-
         st.markdown("**Temperaturvorhersage (°C)**")
         st.line_chart(df_wetter.set_index("Zeit")[["Temperatur (°C)"]])
 
-        st.markdown("**Niederschlag & Regenwahrscheinlichkeit**")
-        st.bar_chart(
-            df_wetter.set_index("Zeit")[["Niederschlag (mm)", "Regen (mm)"]]
-        )
+        st.markdown("**Niederschlag & Regen (mm)**")
+        st.bar_chart(df_wetter.set_index("Zeit")[["Niederschlag (mm)", "Regen (mm)"]])
+
         st.dataframe(df_wetter, use_container_width=True)
     else:
         st.info("Wetterdaten für Traunstein konnten aktuell nicht geladen werden.")
 
 with tab_daten:
-    st.subheader("24-Stunden-Prognosetabelle")
-    st.dataframe(df_prog, use_container_width=True)
-
-    c_a, c_b = st.columns(2)
-    with c_a:
-        st.markdown("**Letzte Werte Hochberg / Traun**")
-        st.dataframe(df_hb.tail(15), use_container_width=True)
-    with c_b:
-        st.markdown("**Letzte Werte Seebruck / Chiemsee-Alz**")
-        st.dataframe(df_sb.tail(15), use_container_width=True)
+    st.subheader("Pegelwerte ab heute 00:00 Uhr")
+    for titel, df_p in [
+        ("Hochberg / Traun", df_hb),
+        ("Staudach / Tiroler Achen", df_ac),
+        ("Seebruck / Chiemsee-Alz", df_sb),
+    ]:
+        st.markdown(f"**{titel}**")
+        if not df_p.empty:
+            sub = df_p[df_p["Zeit"] >= tag_start_00]
+            st.dataframe(sub.tail(30) if not sub.empty else df_p.tail(15), use_container_width=True)
+        else:
+            st.info("Keine Werte verfügbar.")

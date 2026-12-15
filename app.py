@@ -13,7 +13,7 @@ st.set_page_config(
 
 st.title("🌊 24h-Tagesprognose (ab 00:00 Uhr): Traun & Chiemsee (Tiroler Achen)")
 st.caption(
-    "Kombinierte Auswertung mit Chiemsee-Puffer, Tiroler Achen, Mühlbach-Schaltung, Wetter & Richtwert 59 m³/s ≈ 31,62 MW"
+    "Kombinierte Auswertung mit Chiemsee-Puffer, Tiroler Achen, Mühlbach (+1,6 m³/s), Zählerabgleich & Richtwert 59 m³/s ≈ 31,62 MW"
 )
 
 # --- AUSWAHLFENSTER LINKS OBEN: MÜHLBACH ---
@@ -22,18 +22,17 @@ with top_left:
     muehlbach_modus = st.selectbox(
         "🔀 Mühlbach-Schaltung",
         options=[
-            "Eingeleitet in den Kanal (+2 m³/s)",
-            "Ausgeleitet in die Alz (+0 m³/s)",
+            "Eingeleitet in den Kanal (+1,6 m³/s)",
+            "Ausgeleitet in die Alz (+0,0 m³/s)",
         ],
         index=0,
-        help="Standard: Eingeleitet in den Kanal (+2 m³/s). Bei Ausleitung in die Alz wird 0 m³/s addiert.",
+        help="Standard: Eingeleitet in den Kanal (+1,6 m³/s). Bei Ausleitung in die Alz wird 0,0 m³/s addiert.",
     )
 
-muehlbach_zusatz_m3s = 2.0 if muehlbach_modus.startswith("Eingeleitet") else 0.0
-kleine_baeche_hintergrund_m3s = 4.0  # Läuft still im Hintergrund mit, wird nirgends aufgezeichnet
+muehlbach_zusatz_m3s = 1.6 if muehlbach_modus.startswith("Eingeleitet") else 0.0
 
-# --- SEITENLEISTE: PARAMETER ---
-st.sidebar.header("⚡ Leistung & Tagesfenster")
+# --- SEITENLEISTE: PARAMETER & ZÄHLERABGLEICH ---
+st.sidebar.header("⚡ Leistung & Zählerabgleich")
 mw_pro_m3s = st.sidebar.number_input(
     "Leistungsfaktor (MW je m³/s)",
     min_value=0.05,
@@ -44,9 +43,25 @@ mw_pro_m3s = st.sidebar.number_input(
     help="Richtwert: 59 m³/s = 31,62 MW -> ca. 0,5359 MW je m³/s",
 )
 
+zaehler_energie_seit_00_mwh = st.sidebar.number_input(
+    "Zählerstand ab 00:00 Uhr (MWh)",
+    min_value=0.0,
+    max_value=5000.0,
+    value=291.5,
+    step=0.5,
+    format="%.1f",
+    help="Gemessene Energie ab 00:00 Uhr bis aktuell – kalibriert die restlichen kleinen Zuläufe.",
+)
+
+zaehler_abgleich_aktiv = st.sidebar.checkbox(
+    "Kleine Zuläufe automatisch an Zählerstand anpassen",
+    value=True,
+    help="Passt die nicht separat aufgezeichneten kleinen Zuläufe so an, dass die bisherige Produktion seit 00:00 Uhr dem Zählerstand entspricht.",
+)
+
 lag_hochberg_h = st.sidebar.slider("Laufzeit Hochberg / Traun (h)", 1, 16, 7, 1)
 lag_seebruck_h = st.sidebar.slider("Laufzeit Seebruck / Alz (h)", 1, 18, 8, 1)
-summen_faktor = st.sidebar.slider("Faktor auf Gesamtzufuhr", 0.50, 1.50, 1.00, 0.02)
+summen_faktor = st.sidebar.slider("Faktor auf Hauptzuläufe", 0.50, 1.50, 1.00, 0.02)
 
 st.sidebar.header("🏔️ Chiemsee-Puffer & Tiroler Achen")
 achen_puffer_gewicht = st.sidebar.slider(
@@ -55,7 +70,6 @@ achen_puffer_gewicht = st.sidebar.slider(
     max_value=1.0,
     value=0.35,
     step=0.05,
-    help="Wie stark Änderungen der Tiroler Achen (Staudach) den Chiemsee-Ausfluss über den Puffer mitprägen.",
 )
 chiemsee_glaettung_h = st.sidebar.slider(
     "Chiemsee-Puffer-Glättung (Stunden)",
@@ -63,7 +77,6 @@ chiemsee_glaettung_h = st.sidebar.slider(
     max_value=24,
     value=8,
     step=1,
-    help="Glättet Zufluss- und Wetterimpulse im Chiemsee, bevor sie am Ausfluss Seebruck ankommen.",
 )
 
 st.sidebar.header("🌧️ Wetter-Verhalten (Aktuell & Prognose)")
@@ -271,7 +284,7 @@ def wetter_impuls(ziel_zeit: pd.Timestamp, verzoegerung_h: int) -> float:
     return 0.0
 
 
-# --- CHIEMSEE-PUFFER & 24h-BERECHNUNG AB 00:00 UHR ---
+# --- CHIEMSEE-PUFFER & VERLAUF AB 00:00 UHR ---
 puffer_stand = 0.0
 alpha_puffer = 1.0 / max(1.0, float(chiemsee_glaettung_h))
 
@@ -317,37 +330,61 @@ for t in stunden_tag_24:
         q_hb = max(0.0, basis_hb + trend_hb * trend_gewicht * stunden_voraus + w_hb)
     hochberg_verlauf_map[t] = q_hb
 
-    if abs(w_chiemsee + (wetter_impuls(t, 7))) > 0.15:
-        wetter_text_map[t] = f"Wetter-Effekt: {w_chiemsee + wetter_impuls(t, 7):+.1f} m³/s"
+    eff_w = w_chiemsee + wetter_impuls(t, 7)
+    if abs(eff_w) > 0.15:
+        wetter_text_map[t] = f"Wetter-Effekt: {eff_w:+.1f} m³/s"
     else:
         wetter_text_map[t] = "Neutral / gering"
 
-zeilen_24h = []
+# --- KLEINE ZULÄUFE (STILL IM HINTERGRUND, AN ZÄHLERSTAND KALIBRIERT) ---
+basis_zeilen = []
 for t in stunden_tag_24:
     t_hb_ankunft = t - timedelta(hours=lag_hochberg_h)
     t_sb_ankunft = t - timedelta(hours=lag_seebruck_h)
-
     q_hb_eff = hochberg_verlauf_map.get(t_hb_ankunft, basis_hb)
     q_sb_eff = chiemsee_ausfluss_map.get(t_sb_ankunft, basis_sb)
     q_ac_eff = achen_verlauf_map.get(t, basis_ac)
-
-    # +4 m³/s kleine Bäche (stiller Hintergrund) + Mühlbach-Schaltung (+2 oder 0 m³/s)
-    q_gesamt = max(
-        0.0,
-        (q_hb_eff + q_sb_eff) * summen_faktor
-        + kleine_baeche_hintergrund_m3s
-        + muehlbach_zusatz_m3s,
+    q_haupt = max(0.0, (q_hb_eff + q_sb_eff) * summen_faktor + muehlbach_zusatz_m3s)
+    basis_zeilen.append(
+        {
+            "t": t,
+            "ist_bisher": t <= aktuelle_stunde,
+            "q_hb": q_hb_eff,
+            "q_sb": q_sb_eff,
+            "q_ac": q_ac_eff,
+            "q_haupt": q_haupt,
+        }
     )
+
+df_basis = pd.DataFrame(basis_zeilen)
+bisher_mask = df_basis["ist_bisher"]
+anzahl_bisher_h = max(1, int(bisher_mask.sum()))
+
+# Benötigte Gesamtleistung (MW) im Schnitt der bisherigen Stunden seit 00:00 Uhr für z.B. 291,5 MWh
+soll_leistung_bisher_mw = zaehler_energie_seit_00_mwh / float(anzahl_bisher_h)
+soll_q_bisher_m3s = soll_leistung_bisher_mw / max(0.01, mw_pro_m3s)
+ist_q_haupt_bisher_m3s = float(df_basis.loc[bisher_mask, "q_haupt"].mean())
+
+if zaehler_abgleich_aktiv and zaehler_energie_seit_00_mwh > 0:
+    kleine_zulaufe_m3s = max(0.0, min(80.0, soll_q_bisher_m3s - ist_q_haupt_bisher_m3s))
+else:
+    kleine_zulaufe_m3s = 4.0
+
+# --- 24-STUNDEN-BERECHNUNG VON 00:00 BIS 23:00 UHR ---
+zeilen_24h = []
+for idx, row in df_basis.iterrows():
+    t = row["t"]
+    q_gesamt = max(0.0, row["q_haupt"] + kleine_zulaufe_m3s)
     leistung_mw = q_gesamt * mw_pro_m3s
-    arbeit_mwh = leistung_mw
+    arbeit_mwh = leistung_mw  # 1 Stunde -> MW * 1 h = MWh
 
     zeilen_24h.append(
         {
             "Uhrzeit": t.strftime("%d.%m. %H:%M"),
-            "Zeitraum": "Bisher (ab 00:00)" if t <= aktuelle_stunde else "Prognose",
-            "Hochberg Traun": round(q_hb_eff, 1),
-            "Seebruck Alz (Chiemsee)": round(q_sb_eff, 1),
-            "Tiroler Achen (Staudach)": round(q_ac_eff, 1),
+            "Zeitraum": "Bisher (ab 00:00)" if row["ist_bisher"] else "Prognose",
+            "Hochberg Traun": round(row["q_hb"], 1),
+            "Seebruck Alz (Chiemsee)": round(row["q_sb"], 1),
+            "Tiroler Achen (Staudach)": round(row["q_ac"], 1),
             "Mühlbach (+m³/s)": round(muehlbach_zusatz_m3s, 1),
             "Gesamt (m³/s)": round(q_gesamt, 1),
             "Leistung (MW)": round(leistung_mw, 2),
@@ -358,16 +395,29 @@ for t in stunden_tag_24:
 
 df_24h = pd.DataFrame(zeilen_24h)
 
-energie_24h_gesamt = df_24h["Energie / h (MWh)"].sum()
-energie_bisher = df_24h[df_24h["Zeitraum"] == "Bisher (ab 00:00)"]["Energie / h (MWh)"].sum()
-energie_rest = df_24h[df_24h["Zeitraum"] == "Prognose"]["Energie / h (MWh)"].sum()
-mittel_q_24h = df_24h["Gesamt (m³/s)"].mean()
+# Bei aktivem Zählerabgleich stimmt die Summe ab 00:00 Uhr exakt mit dem Zählerstand überein
+if zaehler_abgleich_aktiv and zaehler_energie_seit_00_mwh > 0:
+    energie_bisher = float(zaehler_energie_seit_00_mwh)
+else:
+    energie_bisher = float(
+        df_24h[df_24h["Zeitraum"] == "Bisher (ab 00:00)"]["Energie / h (MWh)"].sum()
+    )
 
-st.info(f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info} | **Mühlbach:** {muehlbach_modus}")
+energie_rest = float(
+    df_24h[df_24h["Zeitraum"] == "Prognose"]["Energie / h (MWh)"].sum()
+)
+energie_24h_gesamt = energie_bisher + energie_rest
+mittel_q_24h = float(df_24h["Gesamt (m³/s)"].mean())
+
+st.info(
+    f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info} | "
+    f"**Mühlbach:** {muehlbach_modus} | "
+    f"**Zähler ab 00:00 Uhr:** {zaehler_energie_seit_00_mwh:.1f} MWh"
+)
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("⚡ 24h-Energie ab 00:00 Uhr", f"{energie_24h_gesamt:.1f} MWh")
-m2.metric("🕒 Davon ab 00:00 Uhr", f"{energie_bisher:.1f} MWh")
+m2.metric("🕒 Zählerstand ab 00:00 Uhr", f"{energie_bisher:.1f} MWh")
 m3.metric("🔮 Restliche Stunden (24h)", f"{energie_rest:.1f} MWh")
 m4.metric("💧 Ø Abfluss (24h)", f"{mittel_q_24h:.1f} m³/s")
 

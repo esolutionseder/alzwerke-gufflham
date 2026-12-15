@@ -60,26 +60,43 @@ STATIONS = {
 }
 
 @st.cache_data(ttl=600)
+@st.cache_data(ttl=600)
 def fetch_hnd_abfluss(slug: str) -> pd.DataFrame:
     """Lädt die aktuelle Abfluss-Tabelle vom HND Bayern."""
-    url = f"https://www.hnd.bayern.de/pegel/inn/{slug}/abfluss/tabelle"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        resp = requests.get(url, headers=headers, timeout=15)
-        resp.raise_for_status()
-        tables = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
-        for df in tables:
-            cols = [str(c).lower() for c in df.columns]
-            if any("datum" in c or "zeit" in c for c in cols) and any("abfluss" in c or "m³/s" in c for c in cols):
-                df = df.iloc[:, :2].copy()
-                df.columns = ["Zeit", "Abfluss"]
-                df["Zeit"] = pd.to_datetime(df["Zeit"], format="%d.%m.%Y %H:%M", errors="coerce")
-                df["Abfluss"] = pd.to_numeric(df["Abfluss"], errors="coerce")
-                df = df.dropna().sort_values("Zeit").reset_index(drop=True)
-                if not df.empty:
-                    return df
-    except Exception as e:
-        st.warning(f"Abruf-Hinweis für {slug}: {e}")
+    urls = [
+        f"https://www.hnd.bayern.de/pegel/inn/{slug}/tabelle?methode=abfluss&",
+        f"https://www.hnd.bayern.de/pegel/inn/{slug}/abfluss",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+    }
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+            resp.raise_for_status()
+            tables = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
+            for df in tables:
+                cols = [str(c).lower() for c in df.columns]
+                if any("datum" in c or "zeit" in c for c in cols) and any("abfluss" in c or "m³/s" in c for c in cols):
+                    clean = df.iloc[:, :2].copy()
+                    clean.columns = ["Zeit", "Abfluss"]
+                    clean["Zeit"] = clean["Zeit"].astype(str).str.strip()
+                    clean["Zeit"] = pd.to_datetime(clean["Zeit"], format="%d.%m.%Y %H:%M", errors="coerce")
+                    clean["Abfluss"] = (
+                        clean["Abfluss"]
+                        .astype(str)
+                        .str.replace("\xa0", "", regex=False)
+                        .str.replace(" ", "", regex=False)
+                        .str.replace(",", ".", regex=False)
+                    )
+                    clean["Abfluss"] = pd.to_numeric(clean["Abfluss"], errors="coerce")
+                    clean = clean.dropna().sort_values("Zeit").reset_index(drop=True)
+                    if not clean.empty:
+                        return clean
+        except Exception:
+            continue
     return pd.DataFrame(columns=["Zeit", "Abfluss"])
 
 @st.cache_data(ttl=1800)

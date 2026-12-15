@@ -1,7 +1,6 @@
 import io
 from datetime import timedelta
 
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -14,8 +13,24 @@ st.set_page_config(
 
 st.title("🌊 24h-Tagesprognose (ab 00:00 Uhr): Traun & Chiemsee (Tiroler Achen)")
 st.caption(
-    "Kombinierte Auswertung mit Chiemsee-Puffer, Tiroler Achen, Wetter & Richtwert 59 m³/s ≈ 31,62 MW"
+    "Kombinierte Auswertung mit Chiemsee-Puffer, Tiroler Achen, Mühlbach-Schaltung, Wetter & Richtwert 59 m³/s ≈ 31,62 MW"
 )
+
+# --- AUSWAHLFENSTER LINKS OBEN: MÜHLBACH ---
+top_left, top_mid, top_right = st.columns([2, 1, 1])
+with top_left:
+    muehlbach_modus = st.selectbox(
+        "🔀 Mühlbach-Schaltung",
+        options=[
+            "Eingeleitet in den Kanal (+2 m³/s)",
+            "Ausgeleitet in die Alz (+0 m³/s)",
+        ],
+        index=0,
+        help="Standard: Eingeleitet in den Kanal (+2 m³/s). Bei Ausleitung in die Alz wird 0 m³/s addiert.",
+    )
+
+muehlbach_zusatz_m3s = 2.0 if muehlbach_modus.startswith("Eingeleitet") else 0.0
+kleine_baeche_hintergrund_m3s = 4.0  # Läuft still im Hintergrund mit, wird nirgends aufgezeichnet
 
 # --- SEITENLEISTE: PARAMETER ---
 st.sidebar.header("⚡ Leistung & Tagesfenster")
@@ -149,8 +164,10 @@ def lade_wetter_traunstein() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-if st.button("🔄 Jetzt aktualisieren"):
-    st.cache_data.clear()
+with top_right:
+    st.write("")
+    if st.button("🔄 Jetzt aktualisieren"):
+        st.cache_data.clear()
 
 df_hb = lade_hnd_reihe(PEGEL["hochberg"]["slug"])
 df_ac = lade_hnd_reihe(PEGEL["achen"]["slug"])
@@ -218,7 +235,6 @@ basis_hb = float(s_hb.iloc[-1]) if not s_hb.empty else 0.0
 basis_ac = float(s_ac.iloc[-1]) if not s_ac.empty else 0.0
 basis_sb = float(s_sb.iloc[-1]) if not s_sb.empty else 0.0
 
-# Aktueller Wettereffekt (für Einordnung & Verhalten)
 aktuelles_wetter_info = "Keine Wetterdaten"
 if not df_wetter.empty:
     w_idx = df_wetter.set_index("Zeit")
@@ -256,7 +272,6 @@ def wetter_impuls(ziel_zeit: pd.Timestamp, verzoegerung_h: int) -> float:
 
 
 # --- CHIEMSEE-PUFFER & 24h-BERECHNUNG AB 00:00 UHR ---
-# Wir bauen zuerst den stündlichen Chiemsee-Zufuhr- & Pufferverlauf ab 00:00 Uhr auf
 puffer_stand = 0.0
 alpha_puffer = 1.0 / max(1.0, float(chiemsee_glaettung_h))
 
@@ -268,7 +283,6 @@ wetter_text_map = {}
 for t in stunden_tag_24:
     stunden_voraus = max(0.0, (t - aktuelle_stunde).total_seconds() / 3600.0)
 
-    # 1. Tiroler Achen (Staudach)
     if (not s_ac.empty) and (t <= s_ac.index.max()) and (t >= s_ac.index.min()):
         q_ac = float(s_ac.asof(t))
     elif (not s_ac.empty) and (t < s_ac.index.min()):
@@ -278,13 +292,11 @@ for t in stunden_tag_24:
         q_ac = max(0.0, basis_ac + trend_ac * trend_gewicht * stunden_voraus + w_ac)
     achen_verlauf_map[t] = q_ac
 
-    # 2. Chiemsee-Aufpufferung aus Tiroler Achen + direktem Wetter auf den Chiemsee
     w_chiemsee = wetter_impuls(t, verzoegerung_h=5)
     achen_abweichung = (q_ac - basis_ac) * achen_puffer_gewicht
     soll_puffer = achen_abweichung + w_chiemsee
     puffer_stand = puffer_stand + alpha_puffer * (soll_puffer - puffer_stand)
 
-    # Seebruck (Chiemsee-Ausfluss): ab 00:00 Uhr gemessene Werte nutzen, sonst gepuffert fortschreiben
     if (not s_sb.empty) and (t <= s_sb.index.max()) and (t >= s_sb.index.min()):
         q_sb = float(s_sb.asof(t))
     elif (not s_sb.empty) and (t < s_sb.index.min()):
@@ -296,7 +308,6 @@ for t in stunden_tag_24:
         )
     chiemsee_ausfluss_map[t] = q_sb
 
-    # 3. Hochberg (Traun)
     if (not s_hb.empty) and (t <= s_hb.index.max()) and (t >= s_hb.index.min()):
         q_hb = float(s_hb.asof(t))
     elif (not s_hb.empty) and (t < s_hb.index.min()):
@@ -311,7 +322,6 @@ for t in stunden_tag_24:
     else:
         wetter_text_map[t] = "Neutral / gering"
 
-# Jetzt 24 Stunden ab 00:00 Uhr mit Laufzeiten in die Kraftwerks-Prognose übersetzen
 zeilen_24h = []
 for t in stunden_tag_24:
     t_hb_ankunft = t - timedelta(hours=lag_hochberg_h)
@@ -321,9 +331,15 @@ for t in stunden_tag_24:
     q_sb_eff = chiemsee_ausfluss_map.get(t_sb_ankunft, basis_sb)
     q_ac_eff = achen_verlauf_map.get(t, basis_ac)
 
-    q_gesamt = max(0.0, (q_hb_eff + q_sb_eff) * summen_faktor)
+    # +4 m³/s kleine Bäche (stiller Hintergrund) + Mühlbach-Schaltung (+2 oder 0 m³/s)
+    q_gesamt = max(
+        0.0,
+        (q_hb_eff + q_sb_eff) * summen_faktor
+        + kleine_baeche_hintergrund_m3s
+        + muehlbach_zusatz_m3s,
+    )
     leistung_mw = q_gesamt * mw_pro_m3s
-    arbeit_mwh = leistung_mw  # 1 Stunde -> MW * 1 h = MWh
+    arbeit_mwh = leistung_mw
 
     zeilen_24h.append(
         {
@@ -332,6 +348,7 @@ for t in stunden_tag_24:
             "Hochberg Traun": round(q_hb_eff, 1),
             "Seebruck Alz (Chiemsee)": round(q_sb_eff, 1),
             "Tiroler Achen (Staudach)": round(q_ac_eff, 1),
+            "Mühlbach (+m³/s)": round(muehlbach_zusatz_m3s, 1),
             "Gesamt (m³/s)": round(q_gesamt, 1),
             "Leistung (MW)": round(leistung_mw, 2),
             "Energie / h (MWh)": round(arbeit_mwh, 2),
@@ -346,7 +363,7 @@ energie_bisher = df_24h[df_24h["Zeitraum"] == "Bisher (ab 00:00)"]["Energie / h 
 energie_rest = df_24h[df_24h["Zeitraum"] == "Prognose"]["Energie / h (MWh)"].sum()
 mittel_q_24h = df_24h["Gesamt (m³/s)"].mean()
 
-st.info(f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info}")
+st.info(f"**Aktueller Wetter- & Abflussstatus:** {aktuelles_wetter_info} | **Mühlbach:** {muehlbach_modus}")
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("⚡ 24h-Energie ab 00:00 Uhr", f"{energie_24h_gesamt:.1f} MWh")
